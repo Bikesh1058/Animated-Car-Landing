@@ -1845,6 +1845,13 @@
                 <button class="engine-profile-btn py-[9px] px-3.5 border border-white/[0.12] rounded-full bg-white/[0.03] text-[10.5px] cursor-pointer transition text-[#c0c0ba]" type="button" data-engine="v8">Twin-Turbo V8</button>
                 <button class="engine-profile-btn py-[9px] px-3.5 border border-white/[0.12] rounded-full bg-white/[0.03] text-[10.5px] cursor-pointer transition text-[#c0c0ba]" type="button" data-engine="ev">Dual-Motor EV</button>
               </div>
+
+              <div class="mt-4 inline-flex items-center gap-2.5 py-1.5 px-3 rounded-lg border border-white/[0.08] bg-white/[0.02] text-[10.5px] text-[#9b9b94]" id="engine-audio-status" aria-live="polite">
+                <span class="w-1.5 h-3 rounded-full bg-accent" aria-hidden="true"></span>
+                <span id="engine-track-label">Porsche 911 GT3 (992) · Fi Exhaust</span>
+                <span class="text-[#666660]" aria-hidden="true">·</span>
+                <span class="text-[9.5px] uppercase tracking-[0.14em] text-[#b4b4ad]" id="engine-load-badge">Recorded Track</span>
+              </div>
             </div>
 
             <div class="border border-white/10 rounded-panel p-7 bg-black/45 backdrop-blur-[14px] flex flex-col items-center text-center relative">
@@ -2981,8 +2988,43 @@
 
       if (filterResetBtn) filterResetBtn.addEventListener('click', resetAllFilters);
 
-      // Engine sound synthesizer (Web Audio API)
+      // Real recorded engine audio (Wikimedia Commons CC recordings + Web Audio FFT analyzer)
+      const ENGINE_TRACKS = {
+        flat6: {
+          label: 'Porsche 911 GT3 (992) · Fi Exhaust',
+          url: 'https://upload.wikimedia.org/wikipedia/commons/3/33/Porsche_911_GT3_%28992%29_with_Fi_Exhaust_-_engine_and_exhaust_sound_%28YouTube_-ZK8A1PT-4k%29.opus',
+          cueStart: 6.2,
+          loopStart: 6.2,
+          loopEnd: 17.5,
+          gain: 0.55,
+          maxRpm: 9000
+        },
+        v8: {
+          label: 'Ferrari F8 Tributo · 3.9L Twin-Turbo V8',
+          url: 'https://upload.wikimedia.org/wikipedia/commons/a/aa/Ferrari_F8_Tributo_-_engine_and_exhaust_sound_%28YouTube_c-4R7yiua98%29.opus',
+          cueStart: 6.0,
+          loopStart: 6.0,
+          loopEnd: 19.5,
+          gain: 0.95,
+          maxRpm: 8000
+        },
+        ev: {
+          label: 'Dual-Motor EV · Electric Drive Acoustic Model',
+          url: null,
+          mode: 'ev-synth',
+          gain: 0.42,
+          maxRpm: 8800
+        }
+      };
+
       let audioCtx = null;
+      let analyserNode = null;
+      let freqData = null;
+      let bufferSourceNode = null;
+      let htmlAudioEl = null;
+      let mediaSourceMap = new WeakMap();
+      let activeSynthNodes = [];
+      let evRig = null;
       let oscNode = null;
       let gainNode = null;
       let filterNode = null;
@@ -2991,6 +3033,13 @@
       let currentRPM = 1100;
       let targetRPM = 1100;
       let activeEngineType = 'flat6';
+      let isThrottleHeld = false;
+      let usingRealAudio = false;
+      let audioSessionToken = 0;
+
+      const audioBufferCache = new Map();
+      const audioLoadPromises = new Map();
+      let noiseBufferCache = null;
 
       const rpmText = document.getElementById('rpm-text');
       const rpmNeedleArc = document.getElementById('rpm-needle-arc');
@@ -2998,35 +3047,207 @@
       const throttleBtn = document.getElementById('throttle-btn');
       const engineProfileSelector = document.querySelector('.engine-profile-selector');
       const engineProfileBtns = document.querySelectorAll('.engine-profile-btn');
+      const engineTrackLabel = document.getElementById('engine-track-label');
+      const engineLoadBadge = document.getElementById('engine-load-badge');
+      const acousticsSection = document.getElementById('acoustics');
+
+      const updateAudioStatusUI = (statusText) => {
+        const track = ENGINE_TRACKS[activeEngineType];
+        if (engineTrackLabel && track) engineTrackLabel.textContent = track.label;
+        if (engineLoadBadge && statusText) engineLoadBadge.textContent = statusText;
+      };
 
       const initAudio = () => {
         if (!audioCtx) {
           const AudioContext = window.AudioContext || window.webkitAudioContext;
-          if (AudioContext) audioCtx = new AudioContext();
+          if (AudioContext) {
+            audioCtx = new AudioContext();
+            analyserNode = audioCtx.createAnalyser();
+            analyserNode.fftSize = 64;
+            analyserNode.smoothingTimeConstant = 0.78;
+            freqData = new Uint8Array(analyserNode.frequencyBinCount);
+            analyserNode.connect(audioCtx.destination);
+          }
         }
         if (audioCtx && audioCtx.state === 'suspended') {
           audioCtx.resume();
         }
       };
 
-      const disposeOscillator = (node) => {
-        if (!node) return;
-        try {
-          node.stop();
-          node.disconnect();
-        } catch (e) { }
+      const preloadEngineBuffer = (key) => {
+        const track = ENGINE_TRACKS[key];
+        if (!track || !track.url) {
+          if (key === activeEngineType) updateAudioStatusUI('Acoustic Model Ready');
+          return Promise.resolve(null);
+        }
+        if (audioBufferCache.has(key)) {
+          if (key === activeEngineType) updateAudioStatusUI('Ready');
+          return Promise.resolve(audioBufferCache.get(key));
+        }
+        if (audioLoadPromises.has(key)) return audioLoadPromises.get(key);
+
+        if (key === activeEngineType) updateAudioStatusUI('Loading recording…');
+
+        const promise = fetch(track.url, { mode: 'cors' })
+          .then((res) => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return res.arrayBuffer();
+          })
+          .then((buf) => {
+            initAudio();
+            if (!audioCtx) throw new Error('AudioContext unavailable');
+            return audioCtx.decodeAudioData(buf);
+          })
+          .then((decoded) => {
+            audioBufferCache.set(key, decoded);
+            if (key === activeEngineType) {
+              updateAudioStatusUI(isThrottleHeld ? 'Playing' : 'Ready');
+              if (isThrottleHeld && !bufferSourceNode) {
+                startEngineTone();
+              }
+            }
+            return decoded;
+          })
+          .catch(() => {
+            if (key === activeEngineType) updateAudioStatusUI('Stream / Synth fallback');
+            return null;
+          })
+          .finally(() => {
+            audioLoadPromises.delete(key);
+          });
+
+        audioLoadPromises.set(key, promise);
+        return promise;
       };
 
-      const startEngineTone = () => {
-        clearTimeout(stopToneTimer);
-        stopToneTimer = null;
-        initAudio();
-        if (!audioCtx) return;
-        if (oscNode) {
-          disposeOscillator(oscNode);
-          oscNode = null;
-        }
+      if (acousticsSection && 'IntersectionObserver' in window) {
+        const acousticsObs = new IntersectionObserver((entries, obs) => {
+          if (entries[0].isIntersecting) {
+            preloadEngineBuffer(activeEngineType);
+            obs.disconnect();
+          }
+        }, { rootMargin: '450px' });
+        acousticsObs.observe(acousticsSection);
+      }
 
+      const disposeAudioNodes = (source, osc, mediaEl, synthList = []) => {
+        if (source) {
+          try {
+            source.stop();
+            source.disconnect();
+          } catch (e) { }
+        }
+        if (osc) {
+          try {
+            osc.stop();
+            osc.disconnect();
+          } catch (e) { }
+        }
+        synthList.forEach((node) => {
+          try {
+            if (typeof node.stop === 'function') node.stop();
+            node.disconnect();
+          } catch (e) { }
+        });
+        if (mediaEl) {
+          try {
+            mediaEl.pause();
+          } catch (e) { }
+        }
+      };
+
+      const getNoiseBuffer = () => {
+        if (noiseBufferCache || !audioCtx) return noiseBufferCache;
+        const length = audioCtx.sampleRate * 2;
+        const buf = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
+        const data = buf.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0;
+        for (let i = 0; i < length; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.997 * b0 + white * 0.029;
+          b1 = 0.985 * b1 + white * 0.032;
+          b2 = 0.950 * b2 + white * 0.048;
+          data[i] = (b0 + b1 + b2 + white * 0.02) * 1.4;
+        }
+        noiseBufferCache = buf;
+        return buf;
+      };
+
+      const startElectricDriveAudio = () => {
+        if (!audioCtx || !analyserNode) return;
+        const now = audioCtx.currentTime;
+
+        gainNode = audioCtx.createGain();
+        gainNode.gain.setValueAtTime(0.005, now);
+        gainNode.gain.exponentialRampToValueAtTime(ENGINE_TRACKS.ev.gain, now + 0.14);
+        gainNode.connect(analyserNode);
+
+        // Layer 1: Low-end electric torque hum
+        const subOsc = audioCtx.createOscillator();
+        subOsc.type = 'triangle';
+        subOsc.frequency.setValueAtTime(64, now);
+        const subFilter = audioCtx.createBiquadFilter();
+        subFilter.type = 'lowpass';
+        subFilter.frequency.setValueAtTime(240, now);
+        subFilter.Q.setValueAtTime(1.8, now);
+        const subGain = audioCtx.createGain();
+        subGain.gain.setValueAtTime(0.55, now);
+        subOsc.connect(subFilter);
+        subFilter.connect(subGain);
+        subGain.connect(gainNode);
+
+        // Layer 2: Primary inverter & helical gear whine
+        const whine1 = audioCtx.createOscillator();
+        whine1.type = 'sine';
+        whine1.frequency.setValueAtTime(195, now);
+        const whine2 = audioCtx.createOscillator();
+        whine2.type = 'sine';
+        whine2.frequency.setValueAtTime(292, now);
+        const harmonic = audioCtx.createOscillator();
+        harmonic.type = 'triangle';
+        harmonic.frequency.setValueAtTime(430, now);
+
+        const whineFilter = audioCtx.createBiquadFilter();
+        whineFilter.type = 'bandpass';
+        whineFilter.frequency.setValueAtTime(340, now);
+        whineFilter.Q.setValueAtTime(2.2, now);
+
+        const g1 = audioCtx.createGain(); g1.gain.setValueAtTime(0.28, now);
+        const g2 = audioCtx.createGain(); g2.gain.setValueAtTime(0.18, now);
+        const gH = audioCtx.createGain(); gH.gain.setValueAtTime(0.06, now);
+
+        whine1.connect(g1); g1.connect(whineFilter);
+        whine2.connect(g2); g2.connect(whineFilter);
+        harmonic.connect(gH); gH.connect(whineFilter);
+        whineFilter.connect(gainNode);
+
+        // Layer 3: Filtered aerodynamic airflow
+        const noiseSrc = audioCtx.createBufferSource();
+        noiseSrc.buffer = getNoiseBuffer();
+        noiseSrc.loop = true;
+        const airFilter = audioCtx.createBiquadFilter();
+        airFilter.type = 'bandpass';
+        airFilter.frequency.setValueAtTime(460, now);
+        airFilter.Q.setValueAtTime(1.2, now);
+        const airGain = audioCtx.createGain();
+        airGain.gain.setValueAtTime(0.12, now);
+        noiseSrc.connect(airFilter);
+        airFilter.connect(airGain);
+        airGain.connect(gainNode);
+
+        subOsc.start(now);
+        whine1.start(now);
+        whine2.start(now);
+        harmonic.start(now);
+        noiseSrc.start(now);
+
+        activeSynthNodes = [subOsc, whine1, whine2, harmonic, noiseSrc, subFilter, whineFilter, airFilter, subGain, g1, g2, gH, airGain];
+        evRig = { subOsc, subFilter, whine1, whine2, harmonic, whineFilter, airFilter, airGain };
+        updateAudioStatusUI('Playing · Acoustic EV');
+      };
+
+      const startSynthFallback = () => {
+        if (!audioCtx || !analyserNode) return;
         oscNode = audioCtx.createOscillator();
         gainNode = audioCtx.createGain();
         filterNode = audioCtx.createBiquadFilter();
@@ -3034,47 +3255,168 @@
         if (activeEngineType === 'flat6') {
           oscNode.type = 'sawtooth';
           filterNode.type = 'lowpass';
-          filterNode.frequency.setValueAtTime(450, audioCtx.currentTime);
-          oscNode.frequency.setValueAtTime(55, audioCtx.currentTime);
+          filterNode.frequency.setValueAtTime(520, audioCtx.currentTime);
+          oscNode.frequency.setValueAtTime(62, audioCtx.currentTime);
         } else if (activeEngineType === 'v8') {
-          oscNode.type = 'triangle';
+          oscNode.type = 'sawtooth';
           filterNode.type = 'lowpass';
-          filterNode.frequency.setValueAtTime(280, audioCtx.currentTime);
-          oscNode.frequency.setValueAtTime(42, audioCtx.currentTime);
+          filterNode.frequency.setValueAtTime(300, audioCtx.currentTime);
+          oscNode.frequency.setValueAtTime(44, audioCtx.currentTime);
         } else {
-          // Electric drive whine
           oscNode.type = 'sine';
           filterNode.type = 'bandpass';
-          filterNode.frequency.setValueAtTime(800, audioCtx.currentTime);
-          oscNode.frequency.setValueAtTime(140, audioCtx.currentTime);
+          filterNode.frequency.setValueAtTime(780, audioCtx.currentTime);
+          oscNode.frequency.setValueAtTime(160, audioCtx.currentTime);
         }
 
         gainNode.gain.setValueAtTime(0.01, audioCtx.currentTime);
-        gainNode.gain.exponentialRampToValueAtTime(0.22, audioCtx.currentTime + 0.1);
+        gainNode.gain.exponentialRampToValueAtTime(0.18, audioCtx.currentTime + 0.12);
 
         oscNode.connect(filterNode);
         filterNode.connect(gainNode);
-        gainNode.connect(audioCtx.destination);
+        gainNode.connect(analyserNode);
         oscNode.start();
+      };
+
+      const startEngineTone = () => {
+        const session = ++audioSessionToken;
+        clearTimeout(stopToneTimer);
+        stopToneTimer = null;
+        initAudio();
+        if (!audioCtx || !analyserNode) return;
+
+        disposeAudioNodes(bufferSourceNode, oscNode, htmlAudioEl, activeSynthNodes);
+        bufferSourceNode = null;
+        oscNode = null;
+        activeSynthNodes = [];
+        evRig = null;
+        if (gainNode) {
+          try { gainNode.disconnect(); } catch (e) { }
+          gainNode = null;
+        }
+        filterNode = null;
+
+        const key = activeEngineType;
+        const track = ENGINE_TRACKS[key];
+
+        if (track.mode === 'ev-synth') {
+          usingRealAudio = false;
+          startElectricDriveAudio();
+          return;
+        }
+
+        const decoded = audioBufferCache.get(key);
+
+        if (decoded) {
+          usingRealAudio = true;
+          const src = audioCtx.createBufferSource();
+          src.buffer = decoded;
+          src.loop = true;
+          const safeLoopEnd = Math.min(decoded.duration, track.loopEnd);
+          const safeCue = Math.min(track.cueStart, Math.max(0, safeLoopEnd - 1));
+          src.loopStart = Math.min(track.loopStart, safeCue);
+          src.loopEnd = safeLoopEnd > src.loopStart + 0.5 ? safeLoopEnd : decoded.duration;
+          src.playbackRate.setValueAtTime(0.96, audioCtx.currentTime);
+
+          gainNode = audioCtx.createGain();
+          gainNode.gain.setValueAtTime(0.005, audioCtx.currentTime);
+          gainNode.gain.exponentialRampToValueAtTime(track.gain, audioCtx.currentTime + 0.09);
+
+          src.connect(gainNode);
+          gainNode.connect(analyserNode);
+          src.start(0, safeCue);
+          bufferSourceNode = src;
+          updateAudioStatusUI('Playing');
+          return;
+        }
+
+        usingRealAudio = false;
+        preloadEngineBuffer(key);
+
+        // Try direct streamed <audio> while AudioBuffer decodes, or synth fallback if codec unavailable
+        const canOgg = document.createElement('audio').canPlayType('audio/ogg; codecs="opus"');
+        if (canOgg && !audioLoadPromises.has(key)) {
+          startSynthFallback();
+          return;
+        }
+        if (canOgg) {
+          try {
+            const audioEl = new Audio();
+            audioEl.crossOrigin = 'anonymous';
+            audioEl.src = track.url;
+            audioEl.loop = true;
+            audioEl.volume = 0.85;
+            audioEl.addEventListener('loadedmetadata', () => {
+              try {
+                audioEl.currentTime = track.cueStart;
+              } catch (e) { }
+            }, { once: true });
+            let meSource = mediaSourceMap.get(audioEl);
+            if (!meSource) {
+              meSource = audioCtx.createMediaElementSource(audioEl);
+              mediaSourceMap.set(audioEl, meSource);
+            }
+            gainNode = audioCtx.createGain();
+            gainNode.gain.setValueAtTime(0.01, audioCtx.currentTime);
+            gainNode.gain.exponentialRampToValueAtTime(Math.min(1.1, track.gain), audioCtx.currentTime + 0.12);
+            meSource.connect(gainNode);
+            gainNode.connect(analyserNode);
+            htmlAudioEl = audioEl;
+            const playRes = audioEl.play();
+            if (playRes && typeof playRes.catch === 'function') {
+              playRes.catch(() => {
+                if (session === audioSessionToken && isThrottleHeld && !bufferSourceNode) {
+                  disposeAudioNodes(null, null, audioEl);
+                  htmlAudioEl = null;
+                  startSynthFallback();
+                }
+              });
+            }
+            usingRealAudio = true;
+            updateAudioStatusUI('Streaming');
+            return;
+          } catch (e) { }
+        }
+
+        startSynthFallback();
       };
 
       const stopEngineTone = () => {
         if (!gainNode || !audioCtx) return;
+        const dyingSource = bufferSourceNode;
         const dyingOsc = oscNode;
+        const dyingMedia = htmlAudioEl;
+        const dyingSynth = activeSynthNodes;
         const dyingGain = gainNode;
+        bufferSourceNode = null;
         oscNode = null;
+        htmlAudioEl = null;
+        activeSynthNodes = [];
+        evRig = null;
         gainNode = null;
         filterNode = null;
+        usingRealAudio = false;
 
-        dyingGain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.35);
+        try {
+          if (dyingSource) {
+            dyingSource.playbackRate.exponentialRampToValueAtTime(0.88, audioCtx.currentTime + 0.38);
+          }
+          dyingGain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.4);
+        } catch (e) { }
+
         clearTimeout(stopToneTimer);
         stopToneTimer = setTimeout(() => {
-          disposeOscillator(dyingOsc);
+          disposeAudioNodes(dyingSource, dyingOsc, dyingMedia, dyingSynth);
+          try { dyingGain.disconnect(); } catch (e) { }
           stopToneTimer = null;
-        }, 360);
+        }, 420);
+
+        const track = ENGINE_TRACKS[activeEngineType];
+        const readyLabel = track?.url ? (audioBufferCache.has(activeEngineType) ? 'Ready' : 'Recorded Track') : 'Acoustic Model Ready';
+        updateAudioStatusUI(readyLabel);
       };
 
-      const updateRPMVisuals = (now) => {
+      const updateRPMVisuals = () => {
         revRafId = null;
         currentRPM += (targetRPM - currentRPM) * 0.12;
         const settled = Math.abs(targetRPM - currentRPM) <= 5 && targetRPM <= 1200;
@@ -3082,26 +3424,49 @@
 
         if (rpmText) rpmText.textContent = Math.round(currentRPM).toLocaleString();
 
-        // Arc dashoffset runs from 283 (1,000 RPM) to 63 (9,000 RPM)
-        const progress = Math.min(1, Math.max(0, (currentRPM - 1000) / 8000));
+        const maxRpm = ENGINE_TRACKS[activeEngineType]?.maxRpm || 9000;
+        const progress = Math.min(1, Math.max(0, (currentRPM - 1000) / (maxRpm - 1000)));
         const offset = 283 - progress * 220;
         if (rpmNeedleArc) rpmNeedleArc.style.strokeDashoffset = String(offset);
 
-        for (let i = 0; i < eqBars.length; i++) {
-          const bar = eqBars[i];
-          const factor = settled ? 0 : (Math.sin(now * 0.015 + i * 0.8) * 0.5 + 0.5);
-          const h = 6 + progress * factor * 30;
-          bar.style.height = `${h}px`;
-          bar.style.opacity = String(0.4 + progress * 0.6);
+        if (analyserNode && freqData && !settled) {
+          analyserNode.getByteFrequencyData(freqData);
         }
 
-        if (oscNode && filterNode && audioCtx) {
-          const freqBase = activeEngineType === 'ev' ? (150 + progress * 700) : (45 + progress * 260);
+        let peakEnergy = 0;
+        for (let i = 0; i < eqBars.length; i++) {
+          const bar = eqBars[i];
+          let level = 0;
+          if (!settled && freqData) {
+            const binIdx = Math.min(freqData.length - 1, Math.floor((i / eqBars.length) * (freqData.length * 0.72)));
+            level = freqData[binIdx] / 255;
+            if (level > peakEnergy) peakEnergy = level;
+          }
+          const h = 6 + (settled ? 0 : Math.max(level * 32, progress * 10));
+          bar.style.height = `${h.toFixed(1)}px`;
+          bar.style.opacity = String(settled ? 0.4 : (0.45 + Math.max(level, progress * 0.5) * 0.55));
+        }
+
+        if (bufferSourceNode && audioCtx) {
+          const rate = 0.96 + progress * 0.1;
+          bufferSourceNode.playbackRate.setTargetAtTime(rate, audioCtx.currentTime, 0.08);
+        } else if (evRig && audioCtx) {
+          const t = audioCtx.currentTime;
+          evRig.subOsc.frequency.setTargetAtTime(62 + progress * 112, t, 0.05);
+          evRig.subFilter.frequency.setTargetAtTime(220 + progress * 280, t, 0.05);
+          evRig.whine1.frequency.setTargetAtTime(190 + progress * 760, t, 0.05);
+          evRig.whine2.frequency.setTargetAtTime(285 + progress * 1140, t, 0.05);
+          evRig.harmonic.frequency.setTargetAtTime(420 + progress * 1680, t, 0.05);
+          evRig.whineFilter.frequency.setTargetAtTime(340 + progress * 1450, t, 0.06);
+          evRig.airFilter.frequency.setTargetAtTime(460 + progress * 1250, t, 0.06);
+          evRig.airGain.gain.setTargetAtTime(0.10 + progress * 0.20, t, 0.06);
+        } else if (oscNode && filterNode && audioCtx) {
+          const freqBase = activeEngineType === 'ev' ? (150 + progress * 680) : (48 + progress * 250);
           oscNode.frequency.setValueAtTime(freqBase, audioCtx.currentTime);
           filterNode.frequency.setValueAtTime(freqBase * 4, audioCtx.currentTime);
         }
 
-        if (!settled) {
+        if (!settled || isThrottleHeld || peakEnergy > 0.02) {
           revRafId = requestAnimationFrame(updateRPMVisuals);
         }
       };
@@ -3113,31 +3478,44 @@
       };
 
       if (throttleBtn) {
-        let isRevving = false;
         const pressThrottle = () => {
-          if (isRevving) return;
-          isRevving = true;
+          if (isThrottleHeld) return;
+          isThrottleHeld = true;
           throttleBtn.classList.add('is-revving');
-          targetRPM = 8800;
+          throttleBtn.setAttribute('aria-pressed', 'true');
+          targetRPM = (ENGINE_TRACKS[activeEngineType]?.maxRpm || 9000) - 200;
           startEngineTone();
           scheduleRevLoop();
         };
 
         const releaseThrottle = () => {
-          if (!isRevving) return;
-          isRevving = false;
+          if (!isThrottleHeld) return;
+          isThrottleHeld = false;
           throttleBtn.classList.remove('is-revving');
+          throttleBtn.setAttribute('aria-pressed', 'false');
           targetRPM = 1100;
           stopEngineTone();
           scheduleRevLoop();
         };
 
+        throttleBtn.addEventListener('pointerenter', () => preloadEngineBuffer(activeEngineType));
         throttleBtn.addEventListener('mousedown', pressThrottle);
         window.addEventListener('mouseup', releaseThrottle);
         throttleBtn.addEventListener('touchstart', (e) => { e.preventDefault(); pressThrottle(); });
         window.addEventListener('touchend', releaseThrottle);
         window.addEventListener('touchcancel', releaseThrottle);
         window.addEventListener('blur', releaseThrottle);
+        throttleBtn.addEventListener('keydown', (e) => {
+          if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+            e.preventDefault();
+            pressThrottle();
+          }
+        });
+        throttleBtn.addEventListener('keyup', (e) => {
+          if (e.key === ' ' || e.key === 'Enter') {
+            releaseThrottle();
+          }
+        });
       }
 
       if (engineProfileSelector) {
@@ -3146,6 +3524,12 @@
           if (!btn) return;
           engineProfileBtns.forEach(b => b.classList.toggle('is-active', b === btn));
           activeEngineType = btn.dataset.engine;
+          updateAudioStatusUI(audioBufferCache.has(activeEngineType) ? 'Ready' : 'Loading recording…');
+          preloadEngineBuffer(activeEngineType);
+          if (isThrottleHeld) {
+            targetRPM = (ENGINE_TRACKS[activeEngineType]?.maxRpm || 9000) - 200;
+            startEngineTone();
+          }
           showToast(`Engine profile: ${btn.textContent}`);
         });
       }
